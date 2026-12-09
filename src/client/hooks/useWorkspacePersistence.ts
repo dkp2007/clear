@@ -66,22 +66,36 @@ export function useWorkspacePersistence() {
   const [preferences, setPreferences] = useState<Preferences>(() => loadInitialPreferences());
 
   useEffect(() => {
-    try {
-      if (persistLocally) {
-        window.localStorage.setItem(STORAGE_PREF_KEY, 'true');
-        const sanitized = chats.map((chat) => ({
-          ...chat,
-          turns: chat.turns.map((turn) => ({ ...turn, imagePreviewUrl: undefined })),
-        }));
-        window.localStorage.setItem(STORAGE_CHATS_KEY, JSON.stringify(sanitized));
-      } else {
-        window.localStorage.removeItem(STORAGE_PREF_KEY);
-        window.localStorage.removeItem(STORAGE_CHATS_KEY);
+    const timer = window.setTimeout(() => {
+      try {
+        if (persistLocally) {
+          window.localStorage.setItem(STORAGE_PREF_KEY, 'true');
+          const sanitized = chats.map((chat) => ({
+            ...chat,
+            turns: chat.turns.map((turn) => ({ ...turn, imagePreviewUrl: undefined })),
+          }));
+          window.localStorage.setItem(STORAGE_CHATS_KEY, JSON.stringify(sanitized));
+        } else {
+          window.localStorage.removeItem(STORAGE_PREF_KEY);
+          window.localStorage.removeItem(STORAGE_CHATS_KEY);
+        }
+      } catch {
+        // Persistence is optional; continue with in-memory state if storage is unavailable.
       }
+    }, 400);
+
+    return () => window.clearTimeout(timer);
+  }, [chats, persistLocally]);
+
+  useEffect(() => {
+    try {
+      // Keep the preference marker responsive while chat history is debounced.
+      if (persistLocally) window.localStorage.setItem(STORAGE_PREF_KEY, 'true');
+      else window.localStorage.removeItem(STORAGE_PREF_KEY);
     } catch {
       // Persistence is optional; continue with in-memory state if storage is unavailable.
     }
-  }, [chats, persistLocally]);
+  }, [persistLocally]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;

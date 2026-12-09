@@ -194,13 +194,10 @@ export function createGeminiRunner(options: {
   adapter: GeminiClientAdapter;
   model: string;
 }): GeminiRunner {
-  let activeModel = options.model;
-
   return {
-    get modelUsed() {
-      return activeModel;
-    },
+    modelUsed: options.model,
     async analyze(req: AnalyzeRequest): Promise<ClearAnalysis> {
+      let usedModel = options.model;
       const language = req.language ?? 'English';
       const detail = req.detail ?? 'detailed';
       const tone = req.tone ?? 'friendly';
@@ -246,25 +243,22 @@ export function createGeminiRunner(options: {
       }
 
       if (req.attachment) {
-        const cleanedData = req.attachment.data.replace(/\s+/g, '');
         const isImage = req.attachment.mimeType.toLowerCase().startsWith('image/');
 
         if (isImage) {
           parts.push({
             inlineData: {
               mimeType: req.attachment.mimeType,
-              data: cleanedData,
+              data: req.attachment.data.replace(/\s+/g, ''),
             },
           });
         } else {
           const preview = (req.attachment.textPreview ?? '').trim();
-          const base64Excerpt = cleanedData.slice(0, 2400);
           parts.push({
             text:
               `Attached file metadata:\n` +
               `- Name: ${req.attachment.fileName ?? 'unknown'}\n` +
               `- MIME type: ${req.attachment.mimeType}\n` +
-              `- Base64 excerpt (possibly binary, may be non-human-readable):\n${base64Excerpt}\n\n` +
               (preview.length > 0
                 ? `Extracted text preview from file:\n---\n${preview}\n---\n`
                 : 'No readable text preview was available from this file.\n') +
@@ -274,7 +268,7 @@ export function createGeminiRunner(options: {
       }
 
       const invokeWithModel = async (targetModel: string) => {
-        activeModel = targetModel;
+        usedModel = targetModel;
         return options.adapter.generateContent({
           model: targetModel,
           contents: [{ role: 'user', parts }],
@@ -305,7 +299,8 @@ export function createGeminiRunner(options: {
               GENERATION_TIMEOUT_MS
             );
             rawText = fallbackResult.text;
-            return parseAndValidateGeminiOutput(requireText(rawText), req.text);
+            const fallbackAnalysis = parseAndValidateGeminiOutput(requireText(rawText), req.text);
+            return Object.assign(fallbackAnalysis, { __modelUsed: usedModel });
           } catch (fallbackErr) {
             if (fallbackErr instanceof GeminiAnalysisError) throw fallbackErr;
             const fbMsg =
@@ -355,7 +350,8 @@ export function createGeminiRunner(options: {
         );
       }
 
-      return parseAndValidateGeminiOutput(requireText(rawText), req.text);
+      const analysis = parseAndValidateGeminiOutput(requireText(rawText), req.text);
+      return Object.assign(analysis, { __modelUsed: usedModel });
     },
   };
 }

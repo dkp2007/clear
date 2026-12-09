@@ -18,6 +18,12 @@ interface RouteResult {
 const SOURCE_OPEN_METEO = 'Open-Meteo';
 const SOURCE_OSM = 'OpenStreetMap Overpass';
 const SOURCE_OSRM = 'OSRM demo routing';
+const LIVE_CACHE_TTL_MS = 60_000;
+const GEOCODE_CACHE_TTL_MS = 5 * 60_000;
+const LIVE_LOOKUP_TIMEOUT_MS = 3_000;
+const liveCache = new Map<string, { expiresAt: number; context: LiveContext }>();
+const liveInFlight = new Map<string, Promise<LiveContext>>();
+const geocodeCache = new Map<string, { expiresAt: number; place: Place | null }>();
 
 async function getJson<T>(url: URL, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
@@ -40,16 +46,25 @@ async function getJson<T>(url: URL, init?: RequestInit): Promise<T> {
 }
 
 async function geocode(query: string): Promise<Place | null> {
+  const cacheKey = query.trim().toLowerCase();
+  const cached = geocodeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.place;
+  geocodeCache.delete(cacheKey);
   const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
   url.search = new URLSearchParams({ name: query, count: '1', language: 'en', format: 'json' }).toString();
   const result = await getJson<{ results?: Array<{ name?: string; country?: string; latitude?: number; longitude?: number }> }>(url);
   const found = result.results?.[0];
-  if (!found || typeof found.latitude !== 'number' || typeof found.longitude !== 'number') return null;
-  return {
+  if (!found || typeof found.latitude !== 'number' || typeof found.longitude !== 'number') {
+    geocodeCache.set(cacheKey, { expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS, place: null });
+    return null;
+  }
+  const place = {
     label: [found.name, found.country].filter(Boolean).join(', ') || query,
     latitude: found.latitude,
     longitude: found.longitude,
   };
+  geocodeCache.set(cacheKey, { expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS, place });
+  return place;
 }
 
 async function weather(place: Place): Promise<string> {
@@ -99,28 +114,36 @@ async function route(origin: Place, destination: Place): Promise<string> {
 
 export function extractLocationHints(text: string): { origin?: string; destination?: string; place?: string } {
   const clean = text.replace(/\s+/g, ' ').trim();
-  const routeMatch = clean.match(/\bfrom\s+(.{2,100}?)\s+to\s+(.{2,100}?)(?=[.!?;]|$)/i);
+  const routeMatch = clean.match(/\bfrom\s+([^.!?;]{2,100}?)\s+to\s+([^.!?;]{2,100}?)(?=[.!?;]|$)/i);
   if (routeMatch) return { origin: routeMatch[1].trim(), destination: routeMatch[2].trim() };
-  const placeMatch = clean.match(/\b(?:near|at|in)\s+(.{2,100}?)(?=[.!?;]|$)/i);
-  return placeMatch ? { place: placeMatch[1].trim() } : {};
+  const placeMatch = clean.match(/\b(?:near|at|in)\s+([^.!?;]{2,100}?)(?=[.!?;]|$)/i);
+  const place = placeMatch?.[1]?.trim();
+  if (!place || /^\d+(?:\s*(?:am|pm|o'clock))?$/i.test(place) || /^(?:a|the|my|our)\s+(?:meeting|call|work|homework|office work)\b/i.test(place)) return {};
+  return { place };
 }
 
-export async function verifyLiveInput(text: string): Promise<LiveContext | null> {
-  const hints = extractLocationHints(text);
-  if (!hints.origin && !hints.place) return null;
-
+async function verifyLiveInputUncached(hints: { origin?: string; destination?: string; place?: string }, cacheKey: string): Promise<LiveContext> {
   const observedAt = new Date().toISOString();
   const checks: LiveContext['checks'] = [];
   const origin = await geocode(hints.origin ?? hints.place!).catch(() => null);
   if (!origin) {
     checks.push({ label: 'Location', status: 'not-found', detail: 'The location phrase could not be geocoded.', source: SOURCE_OPEN_METEO });
-    return { provider: `${SOURCE_OPEN_METEO} + ${SOURCE_OSM}`, location: hints.origin ?? hints.place!, observedAt, summary: 'Live verification could not resolve the location from the input.', checks };
+    const context = { provider: `${SOURCE_OPEN_METEO} + ${SOURCE_OSM}`, location: hints.origin ?? hints.place!, observedAt, summary: 'Live verification could not resolve the location from the input.', checks };
+    liveCache.set(cacheKey, { expiresAt: Date.now() + LIVE_CACHE_TTL_MS, context });
+    return context;
   }
 
-  const weatherResult = await weather(origin).then((detail) => ({ status: 'observed' as const, detail })).catch(() => ({ status: 'unavailable' as const, detail: 'Current weather was unavailable.' }));
+  const [weatherResultRaw, mapResultRaw, destinationRaw] = await Promise.allSettled([
+    weather(origin),
+    osmRoadAndTransit(origin),
+    hints.destination ? geocode(hints.destination) : Promise.resolve(null),
+  ]);
+  const weatherResult = weatherResultRaw.status === 'fulfilled'
+    ? { status: 'observed' as const, detail: weatherResultRaw.value }
+    : { status: 'unavailable' as const, detail: 'Current weather was unavailable.' };
   checks.push({ label: 'Current weather', ...weatherResult, source: SOURCE_OPEN_METEO });
 
-  const mapResult = await osmRoadAndTransit(origin).catch(() => null);
+  const mapResult = mapResultRaw.status === 'fulfilled' ? mapResultRaw.value : null;
   if (mapResult) {
     checks.push({ label: 'Mapped road restrictions', status: 'observed', detail: mapResult.road, source: SOURCE_OSM });
     checks.push({ label: 'Transit map coverage', status: 'observed', detail: mapResult.transit, source: SOURCE_OSM });
@@ -130,7 +153,7 @@ export async function verifyLiveInput(text: string): Promise<LiveContext | null>
 
   let location = origin.label;
   if (hints.destination) {
-    const destination = await geocode(hints.destination).catch(() => null);
+    const destination = destinationRaw.status === 'fulfilled' ? destinationRaw.value : null;
     if (!destination) {
       checks.push({ label: 'Route', status: 'not-found', detail: 'The destination could not be geocoded.', source: SOURCE_OPEN_METEO });
       location = `${origin.label} → ${hints.destination}`;
@@ -144,11 +167,41 @@ export async function verifyLiveInput(text: string): Promise<LiveContext | null>
     checks.push({ label: 'Route safety', status: 'not-verified', detail: 'No origin and destination pair was found in the input.', source: SOURCE_OSRM });
   }
 
-  return {
+  const context = {
     provider: `${SOURCE_OPEN_METEO} + ${SOURCE_OSM}${hints.destination ? ` + ${SOURCE_OSRM}` : ''}`,
     location,
     observedAt,
     summary: 'Live context was looked up from the location phrase in the input. Mapped observations are evidence, not guarantees of current conditions.',
     checks,
   };
+  liveCache.set(cacheKey, { expiresAt: Date.now() + LIVE_CACHE_TTL_MS, context });
+  return context;
+}
+
+export async function verifyLiveInput(text: string): Promise<LiveContext | null> {
+  const hints = extractLocationHints(text);
+  if (!hints.origin && !hints.place) return null;
+
+  const cacheKey = JSON.stringify(hints);
+  const cached = liveCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.context;
+  liveCache.delete(cacheKey);
+
+  const inFlight = liveInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const request = Promise.race([
+    verifyLiveInputUncached(hints, cacheKey),
+    new Promise<LiveContext>((resolve) => setTimeout(() => resolve({
+      provider: `${SOURCE_OPEN_METEO} + ${SOURCE_OSM}${hints.destination ? ` + ${SOURCE_OSRM}` : ''}`,
+      location: [hints.origin ?? hints.place, hints.destination].filter(Boolean).join(' → '),
+      observedAt: new Date().toISOString(),
+      summary: 'Live verification timed out before all providers responded. Treat live checks as unavailable.',
+      checks: [{ label: 'Live verification', status: 'unavailable' as const, detail: 'The bounded live lookup exceeded 3 seconds.', source: 'Clear timeout' }],
+    }), LIVE_LOOKUP_TIMEOUT_MS)),
+  ]).finally(() => {
+    liveInFlight.delete(cacheKey);
+  });
+  liveInFlight.set(cacheKey, request);
+  return request;
 }

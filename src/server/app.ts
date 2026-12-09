@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import compression from 'compression';
 import {
   AnalyzeRequestSchema,
   AnalyzeResponseSchema,
   SchemaValidationError,
+  type ClearAnalysis,
 } from '../shared/schema.js';
 import {
   createDefaultGeminiAdapter,
@@ -26,31 +27,20 @@ export interface AppOptions {
   analyzeRateLimit?: Partial<RateLimitOptions>;
 }
 
-function readEnvFileConfig(): Record<string, string> {
-  const envPath = path.resolve(process.cwd(), '.env');
-  if (!fs.existsSync(envPath)) return {};
-  try {
-    return dotenv.parse(fs.readFileSync(envPath, 'utf8'));
-  } catch {
-    return {};
-  }
-}
+type ClearAnalysisWithModel = ClearAnalysis & { __modelUsed?: string };
 
 export function createApp(options: AppOptions = {}) {
   const app = express();
 
   const resolveRuntimeConfig = () => {
-    const fileEnv = options.apiKey === undefined ? readEnvFileConfig() : {};
     const apiKey = (
       options.apiKey ??
-      fileEnv.GEMINI_API_KEY ??
       process.env.GEMINI_API_KEY ??
       ''
     ).trim();
     const model =
       (
         options.model ??
-        fileEnv.GEMINI_MODEL ??
         process.env.GEMINI_MODEL ??
         FALLBACK_GEMINI_MODEL
       ).trim() || FALLBACK_GEMINI_MODEL;
@@ -76,6 +66,7 @@ export function createApp(options: AppOptions = {}) {
   const liveWeatherRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
 
   app.disable('x-powered-by');
+  app.use(compression());
 
   // Privacy & security headers; never store or cache submissions
   app.use((req, res, next) => {
@@ -148,10 +139,11 @@ export function createApp(options: AppOptions = {}) {
         ...parsedReq.data,
         liveContext: detectedLiveContext ?? undefined,
       });
+      const modelUsed = (analysis as ClearAnalysisWithModel).__modelUsed ?? runtimeConfig.runner.modelUsed ?? runtimeConfig.model;
       const payload = AnalyzeResponseSchema.parse({
         analysis,
         meta: {
-          model: runtimeConfig.runner.modelUsed ?? runtimeConfig.model,
+          model: modelUsed,
           processedAt: new Date().toISOString(),
           stored: false,
           liveContext: detectedLiveContext ?? undefined,
@@ -166,7 +158,15 @@ export function createApp(options: AppOptions = {}) {
   // Serve static production client assets if built
   const staticDir = options.staticDir ?? path.resolve(process.cwd(), 'dist/public');
   if (fs.existsSync(staticDir)) {
-    app.use(express.static(staticDir));
+    app.use(express.static(staticDir, {
+      maxAge: '1y',
+      immutable: true,
+      setHeaders: (res, filePath) => {
+        if (path.basename(filePath) === 'index.html') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) {
         next();

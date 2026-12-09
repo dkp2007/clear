@@ -33,6 +33,19 @@ export const FileAttachmentSchema = z.object({
   textPreview: z.string().max(12_000).optional(),
 });
 
+export const LiveContextSchema = z.object({
+  provider: z.string().trim().min(1).max(200),
+  location: z.string().trim().min(1).max(240),
+  observedAt: z.string().datetime(),
+  summary: z.string().trim().min(1).max(1200),
+  checks: z.array(z.object({
+    label: z.string().trim().min(1).max(80),
+    status: z.enum(['observed', 'not-found', 'unavailable', 'not-verified']),
+    detail: z.string().trim().min(1).max(400),
+    source: z.string().trim().min(1).max(200),
+  })).max(8),
+});
+
 export const AnalyzeRequestSchema = z
   .object({
     text: z
@@ -41,20 +54,7 @@ export const AnalyzeRequestSchema = z
       .optional()
       .default(''),
     attachment: FileAttachmentSchema.optional(),
-    liveContext: z
-      .object({
-        provider: z.string().trim().min(1).max(200),
-        location: z.string().trim().min(1).max(240),
-        observedAt: z.string().datetime(),
-        summary: z.string().trim().min(1).max(1200),
-        checks: z.array(z.object({
-          label: z.string().trim().min(1).max(80),
-          status: z.enum(['observed', 'not-found', 'unavailable', 'not-verified']),
-          detail: z.string().trim().min(1).max(400),
-          source: z.string().trim().min(1).max(200),
-        })).max(8),
-      })
-      .optional(),
+    liveContext: LiveContextSchema.optional(),
     contextSummary: z.string().max(1000).optional(),
     language: z.enum(SUPPORTED_LANGUAGES).optional().default('English'),
     detail: z.enum(['quick', 'detailed']).optional().default('detailed'),
@@ -154,37 +154,13 @@ export const AnalyzeResponseSchema = z.object({
     model: z.string(),
     processedAt: z.string(),
     stored: z.literal(false),
-    liveContext: z
-      .object({
-        provider: z.string().trim().min(1).max(200),
-        location: z.string().trim().min(1).max(240),
-        observedAt: z.string().datetime(),
-        summary: z.string().trim().min(1).max(1200),
-        checks: z.array(z.object({
-          label: z.string().trim().min(1).max(80),
-          status: z.enum(['observed', 'not-found', 'unavailable', 'not-verified']),
-          detail: z.string().trim().min(1).max(400),
-          source: z.string().trim().min(1).max(200),
-        })).max(8),
-      })
-      .optional(),
+    liveContext: LiveContextSchema.optional(),
   }),
 });
 
 export type FileAttachment = z.infer<typeof FileAttachmentSchema>;
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequestSchema>;
-export interface LiveContext {
-  provider: string;
-  location: string;
-  observedAt: string;
-  summary: string;
-  checks: Array<{
-    label: string;
-    status: 'observed' | 'not-found' | 'unavailable' | 'not-verified';
-    detail: string;
-    source: string;
-  }>;
-}
+export type LiveContext = z.infer<typeof LiveContextSchema>;
 export type FactItem = z.infer<typeof FactItemSchema>;
 export type InferenceItem = z.infer<typeof InferenceItemSchema>;
 export type UnknownItem = z.infer<typeof UnknownItemSchema>;
